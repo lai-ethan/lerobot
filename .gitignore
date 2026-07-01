@@ -12,6 +12,21 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
+### Customizations ###
+outputs/
+wandb/
+.cache/
+*.mp4
+*.safetensors
+*.pt
+*.pth
+*.ckpt
+__pycache__/
+*.log
+*.parquet
+*.jsonl
+outputs/captured_images/
+
 ### Environments & Dependencies ###
 .env
 .venv
