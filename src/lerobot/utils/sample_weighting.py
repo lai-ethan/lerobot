@@ -35,6 +35,7 @@ Example usage:
 
 from __future__ import annotations
 
+import logging
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -129,7 +130,16 @@ def make_sample_weighter(
         # No-op weighter that returns uniform weights
         return UniformWeighter(device=device)
 
-    raise ValueError(f"Unknown sample weighting type: '{config.type}'. Supported types: 'rabc', 'uniform'")
+    # tambelab local addition: absolute per-frame reward weighting (reward-weighted BC).
+    # Unlike RA-BC (which weights by progress *delta* over a chunk), this weights by the
+    # frame's absolute reward, so a whole successful trajectory (grasp+lift included) is
+    # up-weighted and graded failures are down-weighted (never to 0). See RewardWeighter.
+    if config.type == "reward":
+        return _make_reward_weighter(config, device, dataset_root, dataset_repo_id)
+
+    raise ValueError(
+        f"Unknown sample weighting type: '{config.type}'. Supported types: 'rabc', 'uniform', 'reward'"
+    )
 
 
 def _make_rabc_weighter(
@@ -183,6 +193,79 @@ def _make_rabc_weighter(
         device=device,
         **config.extra_params,
     )
+
+
+def _make_reward_weighter(
+    config: SampleWeightingConfig,
+    device: torch.device,
+    dataset_root: str | None = None,
+    dataset_repo_id: str | None = None,
+) -> SampleWeighter:
+    """tambelab local addition: build a RewardWeighter from a reward parquet.
+
+    Reuses ``progress_path`` to point at the reward parquet, or auto-detects
+    ``{dataset_root}/reward_weights.parquet``. See tambelab_so101/scripts/build_reward_weights.py.
+    """
+    reward_path = config.progress_path
+    if reward_path is None:
+        if dataset_root:
+            reward_path = str(Path(dataset_root) / "reward_weights.parquet")
+        elif dataset_repo_id:
+            reward_path = f"hf://datasets/{dataset_repo_id}/reward_weights.parquet"
+        else:
+            raise ValueError(
+                "reward sample weighting requires 'progress_path' (the reward parquet) "
+                "or dataset_root/dataset_repo_id for auto-detection."
+            )
+    return RewardWeighter(
+        reward_path=reward_path, device=device,
+        fallback_weight=float(config.extra_params.get("fallback_weight", 1.0)),
+    )
+
+
+class RewardWeighter(SampleWeighter):
+    """Absolute per-frame reward weighting for reward-weighted BC (tambelab).
+
+    Reads a parquet with columns ``index`` (global frame index) and ``reward`` (float), and
+    weights each sample by its reward — successes ~1.0, graded failures down to a floor, never
+    0. Weights are normalized to sum to the batch size (matching RABCWeights) so the effective
+    learning rate is stable regardless of a batch's reward mix. Frames missing from the parquet
+    get ``fallback_weight`` (default 1.0). Loss becomes ``Σ w_i ℓ_i / Σ w_i`` in update_policy.
+    """
+
+    def __init__(self, reward_path: str, device: torch.device | None = None, fallback_weight: float = 1.0):
+        import pandas as pd
+
+        df = pd.read_parquet(reward_path)
+        if "index" not in df.columns or "reward" not in df.columns:
+            raise ValueError(f"reward parquet {reward_path} must have columns 'index' and 'reward'")
+        self.reward_lookup = {int(i): float(r) for i, r in zip(df["index"], df["reward"])}
+        self.fallback_weight = float(fallback_weight)
+        self.device = device
+        self._n_seen = 0
+        self._n_missing = 0
+        self._reward_sum = 0.0
+
+    def compute_batch_weights(self, batch: dict) -> tuple[torch.Tensor, dict]:
+        if "index" not in batch:
+            logging.warning("RewardWeighter: batch has no 'index'; using uniform weights.")
+            bs = len(next(iter(batch.values())))
+            return torch.ones(bs, device=self.device), {}
+        indices = [int(i) for i in batch["index"].tolist()]
+        rewards = [self.reward_lookup.get(i, self.fallback_weight) for i in indices]
+        self._n_seen += len(indices)
+        self._n_missing += sum(1 for i in indices if i not in self.reward_lookup)
+        self._reward_sum += float(sum(rewards))
+        w = torch.tensor(rewards, dtype=torch.float32, device=self.device)
+        w = w * (len(w) / (w.sum() + 1e-6))  # normalize to sum = batch_size
+        return w, {"mean_reward": float(sum(rewards) / max(1, len(rewards)))}
+
+    def get_stats(self) -> dict:
+        return {
+            "frames_seen": self._n_seen,
+            "frames_missing_reward": self._n_missing,
+            "mean_reward": self._reward_sum / max(1, self._n_seen),
+        }
 
 
 class UniformWeighter(SampleWeighter):
